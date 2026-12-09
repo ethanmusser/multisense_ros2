@@ -2,6 +2,13 @@ multisense:
   sensor_resolution:
       type: none
       description: "Operating resolution for the MultiSense stored as [width, height, disparity]"
+  stream_timeout_s:
+      type: double
+      default_value: 3.0
+      read_only: true
+      description: "Seconds without a requested source before stream diagnostics report stale data. Zero disables the timeout."
+      validation:
+          gt_eq<>: [0.0]
   fps:
       type: int
       default_value: 10

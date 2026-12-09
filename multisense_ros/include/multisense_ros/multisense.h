@@ -36,6 +36,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -248,6 +249,7 @@ private:
     }
 
     void reconcile_streams();
+    diagnostic_msgs::msg::DiagnosticStatus stream_diagnostic();
 
     //
     // Publish static transforms for convenience
@@ -438,6 +440,15 @@ private:
     std::mutex stream_mutex_{};
     std::vector<PublisherStreams> publisher_streams_{};
     StreamSet applied_streams_{};
+    StreamSet requested_streams_{};
+    std::string stream_command_error_;
+
+    using StreamClock = std::chrono::steady_clock;
+    std::map<multisense::DataSource, StreamClock::time_point> stream_started_;
+    // Frame callbacks must never wait for a start/stop command sent to the sensor.
+    std::mutex receipt_mutex_;
+    std::map<multisense::DataSource, StreamClock::time_point> stream_received_;
+    std::chrono::duration<double> stream_timeout_{};
 
     //
     // Has a 3rd aux color camera

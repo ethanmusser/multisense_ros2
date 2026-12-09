@@ -770,6 +770,7 @@ MultiSense::MultiSense(const std::string& node_name,
     paramter_handle_ = add_on_set_parameters_callback(std::bind(&MultiSense::parameter_callback, this, std::placeholders::_1));
     auto params = param_listener_->get_params();
 
+    stream_timeout_ = std::chrono::duration<double>(params.stream_timeout_s);
     pointcloud_max_range_ = params.pointcloud_max_range;
     ptp_tai_to_utc_enabled_ = params.time.ptp_tai_to_utc_enabled;
 
@@ -1019,6 +1020,10 @@ void MultiSense::initialize_thermal_publisher(const std::string &tf_prefix,
             },
             [this](const lms::secondary_application::thermal::FrameGroup &frame)
             {
+                {
+                    std::lock_guard<std::mutex> lock(receipt_mutex_);
+                    stream_received_[lms::DataSource::THERMAL] = StreamClock::now();
+                }
                 return thermal_timestamp(frame.camera_timestamp, frame.ptp_locked);
             });
     }
@@ -1053,14 +1058,33 @@ void MultiSense::start_processing_threads(bool enable_stereo_processing)
         procesing_threads_.emplace_back(std::thread(&MultiSense::color_publisher, this));
 
         channel_->add_image_frame_callback(
-            [this](const auto &frame) { image_frame_notifier_.set_and_notify(frame); });
+            [this](const auto &frame)
+            {
+                {
+                    std::lock_guard<std::mutex> lock(receipt_mutex_);
+                    const auto received = StreamClock::now();
+                    for (const auto &image : frame.images)
+                    {
+                        stream_received_[image.first] = received;
+                    }
+                }
+                image_frame_notifier_.set_and_notify(frame);
+            });
     }
 
     if (info_.imu)
     {
         procesing_threads_.emplace_back(std::thread(&MultiSense::imu_publisher, this));
         channel_->add_imu_frame_callback(
-            [this](const auto &frame) { imu_frame_notifier_.set_and_notify(frame); });
+            [this](const auto &frame)
+            {
+                if (!frame.samples.empty())
+                {
+                    std::lock_guard<std::mutex> lock(receipt_mutex_);
+                    stream_received_[lms::DataSource::IMU] = StreamClock::now();
+                }
+                imu_frame_notifier_.set_and_notify(frame);
+            });
     }
 }
 
@@ -1521,9 +1545,10 @@ void MultiSense::reconcile_streams()
         return;
     }
 
-    const auto required = required_streams(publisher_streams_);
-    const auto to_stop = stream_difference(applied_streams_, required);
-    const auto to_start = stream_difference(required, applied_streams_);
+    requested_streams_ = required_streams(publisher_streams_);
+    stream_command_error_.clear();
+    const auto to_stop = stream_difference(applied_streams_, requested_streams_);
+    const auto to_start = stream_difference(requested_streams_, applied_streams_);
 
     for (const auto &stream : to_stop)
     {
@@ -1542,13 +1567,18 @@ void MultiSense::reconcile_streams()
     {
         if (const auto status = channel_->stop_streams(to_stop); status != lms::Status::OK)
         {
-            RCLCPP_ERROR(get_logger(), "Unable to stop streams: %s", lms::to_string(status).c_str());
+            stream_command_error_ = "Could not stop ";
+            for (const auto source : to_stop)
+                stream_command_error_ += lms::to_string(source) + " ";
+            stream_command_error_ += "(" + lms::to_string(status) + ")";
+            RCLCPP_ERROR(get_logger(), "%s", stream_command_error_.c_str());
             return;
         }
 
         for (const auto stream : to_stop)
         {
             applied_streams_.erase(stream);
+            stream_started_.erase(stream);
         }
     }
 
@@ -1556,10 +1586,16 @@ void MultiSense::reconcile_streams()
     {
         if (const auto status = channel_->start_streams(to_start); status != lms::Status::OK)
         {
-            RCLCPP_ERROR(get_logger(), "Unable to start streams: %s", lms::to_string(status).c_str());
+            stream_command_error_ = "Could not start ";
+            for (const auto source : to_start)
+                stream_command_error_ += lms::to_string(source) + " ";
+            stream_command_error_ += "(" + lms::to_string(status) + ")";
+            RCLCPP_ERROR(get_logger(), "%s", stream_command_error_.c_str());
             return;
         }
         applied_streams_.insert(to_start.begin(), to_start.end());
+        for (const auto source : to_start)
+            stream_started_[source] = StreamClock::now();
     }
 }
 
@@ -1658,6 +1694,57 @@ void MultiSense::publish_config(const multisense::MultiSenseConfig &config)
     config_pub_->publish(std::make_unique<std_msgs::msg::String>(std::move(output)));
 }
 
+diagnostic_msgs::msg::DiagnosticStatus MultiSense::stream_diagnostic()
+{
+    using Status = diagnostic_msgs::msg::DiagnosticStatus;
+    Status status;
+    status.name = std::string(get_fully_qualified_name()) + ": Streams";
+    status.hardware_id = info_.device.serial_number;
+
+    std::scoped_lock lock(stream_mutex_, receipt_mutex_);
+    const auto now = StreamClock::now();
+    std::string missing;
+    bool waiting = false;
+    for (const auto source : requested_streams_)
+    {
+        const auto start = stream_started_.find(source);
+        if (start == stream_started_.end())
+            continue;
+
+        const auto last = stream_received_.find(source);
+        const bool received = last != stream_received_.end() && last->second >= start->second;
+        const auto age = now - (received ? last->second : start->second);
+        const auto name = lms::to_string(source);
+        diagnostic_msgs::msg::KeyValue value;
+        value.key = name;
+        value.value = received ? std::to_string(std::chrono::duration<double>(age).count()) + " s ago"
+                               : "waiting for first frame";
+        status.values.push_back(std::move(value));
+        waiting |= !received;
+        if (stream_timeout_.count() > 0 && age > stream_timeout_)
+        {
+            if (!missing.empty())
+                missing += ", ";
+            missing += name;
+        }
+    }
+    if (!stream_command_error_.empty())
+    {
+        status.level = Status::ERROR;
+        status.message = stream_command_error_;
+    }
+    else if (!missing.empty())
+    {
+        status.level = Status::STALE;
+        status.message = "No recent frames: " + missing;
+    }
+    else if (requested_streams_.empty())
+        status.message = "Idle";
+    else
+        status.message = waiting ? "Waiting for first frame" : "Receiving";
+    return status;
+}
+
 void MultiSense::publish_diagnostics(const std::optional<multisense::MultiSenseStatus> &status)
 {
     using Status = diagnostic_msgs::msg::DiagnosticStatus;
@@ -1736,6 +1823,7 @@ void MultiSense::publish_diagnostics(const std::optional<multisense::MultiSenseS
         }
     }
     report.status = {std::move(hardware), std::move(timing)};
+    report.status.push_back(stream_diagnostic());
     diagnostics_pub_->publish(report);
 }
 

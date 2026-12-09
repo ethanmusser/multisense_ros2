@@ -62,7 +62,7 @@ The MultiSense ROS2 driver publishes data under several namespaces. By default, 
 
 The driver publishes hardware and time synchronization status on `/diagnostics` using the existing one-second sensor status query. Each report identifies the camera by its namespace and serial number.
 
-Hardware streams are enabled while any subscribed publisher needs them, using current publisher subscriber counts, including intra-process and image-transport subscribers. Subscription changes trigger a demand check, and a one-second check recovers from missed match events. Shared streams remain active until their last subscriber leaves.
+Hardware streams are enabled while any subscribed publisher needs them, using current publisher subscriber counts, including intra-process and image-transport subscribers. Subscription changes trigger a demand check, and a one-second check recovers from missed match events. Shared streams remain active until their last subscriber leaves. The `Streams` diagnostic reports command failures and the age of each requested source. Stereo ages measure receipt of complete SDK image frames. Set `stream_timeout_s` to suit the acquisition rate (default 3 seconds, zero disables stale warnings).
 
 ### Main Node (`/multisense`)
 
