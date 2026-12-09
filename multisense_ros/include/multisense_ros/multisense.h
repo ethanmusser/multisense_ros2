@@ -43,6 +43,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 
+#include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <image_transport/image_transport.hpp>
 #include <sensor_msgs/distortion_models.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -267,6 +268,7 @@ private:
     // Function to publish status for convenience
 
     void publish_status(const multisense::MultiSenseStatus &status);
+    void publish_diagnostics(const std::optional<multisense::MultiSenseStatus> &status);
 
     //
     // Function which waits for image frames from the camera, and publishes images if there is
@@ -378,6 +380,7 @@ private:
     rclcpp::Publisher<multisense_msgs::msg::Histogram>::SharedPtr histogram_pub_ = nullptr;
     rclcpp::Publisher<multisense_msgs::msg::Info>::SharedPtr info_pub_ = nullptr;
     rclcpp::Publisher<multisense_msgs::msg::Status>::SharedPtr status_pub_ = nullptr;
+    rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostics_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr config_pub_ = nullptr;
 
     rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_ = nullptr;

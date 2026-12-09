@@ -743,6 +743,7 @@ MultiSense::MultiSense(const std::string& node_name,
     info_pub_ = create_publisher<multisense_msgs::msg::Info>(INFO_TOPIC, latching_qos);
     config_pub_ = create_publisher<std_msgs::msg::String>(RAW_CONFIG_TOPIC, latching_qos);
     status_pub_ = create_publisher<multisense_msgs::msg::Status>(STATUS_TOPIC, default_qos);
+    diagnostics_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", 1);
 
     const rclcpp::QoS sensor_data_qos = rclcpp::SensorDataQoS();
     const auto qos = use_sensor_qos ? sensor_data_qos : default_qos;
@@ -789,11 +790,13 @@ MultiSense::MultiSense(const std::string& node_name,
                 if (!shutdown_)
                 {
                     reconcile_streams();
-                    if (const auto status = channel_->get_system_status(); status)
+                    const auto status = channel_->get_system_status();
+                    if (status)
                     {
                         publish_status(status.value());
                         last_response_time_ns_ = this->now();
                     }
+                    publish_diagnostics(status);
                 }
             });
 }
@@ -1653,6 +1656,87 @@ void MultiSense::publish_config(const multisense::MultiSenseConfig &config)
     output.data = nlohmann::to_string(nlohmann::json{config});
 
     config_pub_->publish(std::make_unique<std_msgs::msg::String>(std::move(output)));
+}
+
+void MultiSense::publish_diagnostics(const std::optional<multisense::MultiSenseStatus> &status)
+{
+    using Status = diagnostic_msgs::msg::DiagnosticStatus;
+    diagnostic_msgs::msg::DiagnosticArray report;
+    report.header.stamp = now();
+
+    Status hardware;
+    hardware.name = std::string(get_fully_qualified_name()) + ": Hardware";
+    hardware.hardware_id = info_.device.serial_number;
+    if (!status)
+    {
+        hardware.level = Status::STALE;
+        hardware.message = "Status query failed";
+        if (const auto age = time_since_last_response())
+        {
+            hardware.message += ", last response " + std::to_string(std::chrono::duration<double>(*age).count()) + " s ago";
+        }
+    }
+    else
+    {
+        for (const auto &[ok, name] : {std::pair{status->system_ok, "system"},
+                                      std::pair{status->camera.cameras_ok, "cameras"},
+                                      std::pair{status->camera.processing_pipeline_ok, "processing pipeline"}})
+        {
+            if (!ok)
+            {
+                hardware.message += hardware.message.empty() ? "Fault: " : ", ";
+                hardware.message += name;
+                hardware.level = Status::ERROR;
+            }
+        }
+        if (hardware.message.empty())
+        {
+            hardware.message = "Healthy";
+        }
+    }
+
+    Status timing;
+    timing.name = std::string(get_fully_qualified_name()) + ": Time synchronization";
+    timing.hardware_id = hardware.hardware_id;
+    switch (timestamp_source_.load())
+    {
+        case TimestampSource::CAMERA: timing.message = "Camera clock"; break;
+        case TimestampSource::SYSTEM:
+            if (status && camera_host_time_offset_)
+            {
+                timing.message = "Host synchronized";
+            }
+            else
+            {
+                timing.level = Status::STALE;
+                timing.message = "Waiting for host clock offset";
+            }
+            break;
+        case TimestampSource::PTP:
+        {
+            if (!status || !status->ptp)
+            {
+                timing.level = Status::STALE;
+                timing.message = "PTP status unavailable";
+            }
+            else if (!status->ptp->grandmaster_present)
+            {
+                timing.level = Status::WARN;
+                timing.message = "PTP grandmaster absent";
+            }
+            else
+            {
+                timing.message = "PTP grandmaster present";
+                diagnostic_msgs::msg::KeyValue offset;
+                offset.key = "Grandmaster offset (ns)";
+                offset.value = std::to_string(status->ptp->grandmaster_offset.count());
+                timing.values.push_back(std::move(offset));
+            }
+            break;
+        }
+    }
+    report.status = {std::move(hardware), std::move(timing)};
+    diagnostics_pub_->publish(report);
 }
 
 void MultiSense::publish_status(const multisense::MultiSenseStatus &status)
