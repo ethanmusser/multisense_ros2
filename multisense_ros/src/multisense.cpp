@@ -72,6 +72,7 @@ struct ParameterStep
 };
 
 constexpr auto TAI_UTC_LEAP_SECOND_OFFSET = 37s;
+constexpr auto MAX_HOST_SYNC_DELAY = 30ms;
 
 rclcpp::Time create_time(const lms::ImuSample &sample,
                          const TimestampSource &time_source,
@@ -1789,14 +1790,19 @@ void MultiSense::publish_diagnostics(const std::optional<multisense::MultiSenseS
     {
         case TimestampSource::CAMERA: timing.message = "Camera clock"; break;
         case TimestampSource::SYSTEM:
-            if (status && camera_host_time_offset_)
+            if (!status || !camera_host_time_offset_)
             {
-                timing.message = "Host synchronized";
+                timing.level = Status::STALE;
+                timing.message = "Host clock offset unavailable";
+            }
+            else if (!status->time || status->time->network_delay >= MAX_HOST_SYNC_DELAY)
+            {
+                timing.level = Status::WARN;
+                timing.message = "Using previous host clock offset";
             }
             else
             {
-                timing.level = Status::STALE;
-                timing.message = "Waiting for host clock offset";
+                timing.message = "Host synchronized";
             }
             break;
         case TimestampSource::PTP:
@@ -1840,7 +1846,7 @@ void MultiSense::publish_status(const multisense::MultiSenseStatus &status)
         //
         // Ignore outliers for delays in status response
 
-        if (status.time->network_delay < 30ms)
+        if (status.time->network_delay < MAX_HOST_SYNC_DELAY)
         {
             if (!camera_host_time_offset_)
             {
